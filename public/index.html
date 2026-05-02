@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UI还原度走查 · 一键对比</title>
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: #0f172a; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    canvas { display: block; width: 100%; height: auto; }
+
+    .upload-area { border: 2px dashed #334155; transition: border-color .2s, background .2s; }
+    .upload-area:hover, .upload-area.drag-over { border-color: #6366f1; background: rgba(99,102,241,.06); }
+
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: #1e293b; }
+    ::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spin { display: inline-block; animation: spin .9s linear infinite; }
+
+    @keyframes fadeIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
+    .fade-in { animation: fadeIn .25s ease-out; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useRef, useEffect, useCallback } = React;
+
+/* ── constants ────────────────────────────────────── */
+const SEV = {
+  严重: { color: '#ef4444', badge: 'bg-red-900/70 text-red-300' },
+  中等: { color: '#f97316', badge: 'bg-orange-900/70 text-orange-300' },
+  轻微: { color: '#eab308', badge: 'bg-yellow-900/70 text-yellow-300' },
+};
+const TYPE_ICON = {
+  颜色:'🎨', 尺寸:'📐', 位置:'📌', 文字:'✍️',
+  圆角:'○', 阴影:'◐', 边框:'▣', 图标:'◆', 布局:'⊞',
+};
+
+/* ── helpers ─────────────────────────────────────── */
+function loadImg(src) {
+  return new Promise(r => { const i = new Image(); i.onload = () => r(i); i.src = src; });
+}
+
+// Wraps text on canvas, returns next y. maxLines = max lines before truncate.
+function canvasWrapText(ctx, text, x, y, maxW, lh, maxLines = 99) {
+  let line = '', cy = y, count = 0;
+  for (const ch of text) {
+    const t = line + ch;
+    if (ctx.measureText(t).width > maxW && line) {
+      count++;
+      if (count >= maxLines) { ctx.fillText(line.slice(0, -1) + '…', x, cy); return cy + lh; }
+      ctx.fillText(line, x, cy);
+      line = ch; cy += lh;
+    } else line = t;
+  }
+  if (line && count < maxLines) { ctx.fillText(line, x, cy); cy += lh; }
+  return cy;
+}
+
+// Count how many lines text needs
+function countLines(ctx, text, maxW) {
+  let line = '', n = 1;
+  for (const ch of text) {
+    const t = line + ch;
+    if (ctx.measureText(t).width > maxW && line) { n++; line = ch; } else line = t;
+  }
+  return n;
+}
+
+function cvRoundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y); ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r); ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h); ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+
+function getImgDimensions(dataUrl) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
+    img.src = dataUrl;
+  });
+}
+
+// Split image into n vertical sections; returns [{dataUrl, yRatio, heightRatio, width, height}]
+async function splitImage(dataUrl, mediaType, n = 3) {
+  const img = await loadImg(dataUrl);
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const baseH = Math.floor(H / n);
+  return Array.from({ length: n }, (_, i) => {
+    const yStart = i * baseH;
+    const sH = (i === n - 1) ? (H - yStart) : baseH;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = sH;
+    cv.getContext('2d').drawImage(img, 0, yStart, W, sH, 0, 0, W, sH);
+    return { dataUrl: cv.toDataURL(mediaType || 'image/png'), yRatio: yStart / H, heightRatio: sH / H, width: W, height: sH };
+  });
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function cropWhiteBorder(dataUrl, mediaType, threshold = 240) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const W = img.naturalWidth, H = img.naturalHeight;
+      const cv = document.createElement('canvas');
+      cv.width = W; cv.height = H;
+      const ctx = cv.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const data = ctx.getImageData(0, 0, W, H).data;
+      const isLight = (x, y) => {
+        const i = (y * W + x) * 4;
+        return data[i] >= threshold && data[i+1] >= threshold && data[i+2] >= threshold;
+      };
+      let top = 0, bottom = H - 1, left = 0, right = W - 1;
+      outer1: for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) { if (!isLight(x, y)) { top = y; break outer1; } } }
+      outer2: for (let y = H - 1; y >= 0; y--) { for (let x = 0; x < W; x++) { if (!isLight(x, y)) { bottom = y; break outer2; } } }
+      outer3: for (let x = 0; x < W; x++) { for (let y = top; y <= bottom; y++) { if (!isLight(x, y)) { left = x; break outer3; } } }
+      outer4: for (let x = W - 1; x >= 0; x--) { for (let y = top; y <= bottom; y++) { if (!isLight(x, y)) { right = x; break outer4; } } }
+      const cw = right - left + 1, ch = bottom - top + 1;
+      if (cw <= 0 || ch <= 0 || (cw === W && ch === H)) { resolve(dataUrl); return; }
+      const out = document.createElement('canvas');
+      out.width = cw; out.height = ch;
+      out.getContext('2d').drawImage(img, left, top, cw, ch, 0, 0, cw, ch);
+      resolve(out.toDataURL(mediaType || 'image/png'));
+    };
+    img.src = dataUrl;
+  });
+}
+
+/* ── UploadZone ──────────────────────────────────── */
+function UploadZone({ title, icon, preview, onFile }) {
+  const inputRef = useRef();
+  const [drag, setDrag] = useState(false);
+
+  const process = async file => {
+    if (!file || !file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = async e => {
+      const cropped = await cropWhiteBorder(e.target.result, file.type);
+      onFile(cropped, file.type);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <div
+      className={`upload-area rounded-xl cursor-pointer min-h-[160px] flex flex-col items-center justify-center p-4 ${drag ? 'drag-over' : ''}`}
+      onClick={() => inputRef.current.click()}
+      onDragEnter={e => { e.preventDefault(); setDrag(true); }}
+      onDragLeave={e => { e.preventDefault(); setDrag(false); }}
+      onDragOver={e => e.preventDefault()}
+      onDrop={e => { e.preventDefault(); setDrag(false); process(e.dataTransfer.files[0]); }}
+    >
+      <input ref={inputRef} type="file" accept="image/*" className="hidden"
+        onChange={e => process(e.target.files[0])} />
+
+      {preview ? (
+        <div className="flex flex-col items-center gap-2 w-full">
+          <div className="relative inline-block">
+            <img src={preview} alt={title}
+              className="max-h-28 max-w-full rounded-lg object-contain shadow-xl" />
+            <span className="absolute -top-2 -right-2 w-6 h-6 bg-emerald-500 rounded-full text-white text-xs flex items-center justify-center font-bold shadow">✓</span>
+          </div>
+          <span className="text-xs text-emerald-400 font-medium">{title} 已上传</span>
+          <span className="text-xs text-slate-500">点击重新上传</span>
+        </div>
+      ) : (
+        <div className="flex flex-col items-center gap-3 text-center select-none">
+          <div className="w-14 h-14 bg-slate-800 rounded-2xl flex items-center justify-center text-3xl">{icon}</div>
+          <div>
+            <p className="text-sm font-semibold text-slate-200">{title}</p>
+            <p className="text-xs text-slate-500 mt-0.5">点击 或 拖拽上传 PNG / JPG</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── draw floating number annotation on image (no border, no lines) ── */
+function drawFloatNumber(ctx, value, ox, oy, cw, ch, severity) {
+  const color = (SEV[severity] || SEV['轻微']).color;
+  const text = String(value);
+  const pad = 4;
+  ctx.font = `bold 13px monospace`;
+  const tw = ctx.measureText(text).width;
+  const bw = tw + pad * 2, bh = 18 + pad * 2;
+  const bx = ox + 4, by = oy + 4;
+
+  ctx.fillStyle = color + 'cc';
+  cvRoundRect(ctx, bx, by, bw, bh, 4);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, bx + bw / 2, by + bh / 2);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+}
+
+/* ── CompareCanvas (并排 / 叠加) ─────────────────── */
+function CompareCanvas({ designSrc, implSrc, issues, selectedId, onSelect, onDelete }) {
+  const [mode,    setMode]    = useState('side');   // 'side' | 'overlay'
+  const [opacity, setOpacity] = useState(0.5);
+  const canvasRef = useRef();
+  const dRef = useRef(null), iRef = useRef(null);
+  const [ready, setReady] = useState(false);
+  const SIDE_GAP = 32;
+
+  /* load images */
+  useEffect(() => {
+    if (!designSrc || !implSrc) return;
+    setReady(false);
+    let n = 0;
+    const done = () => { if (++n === 2) setReady(true); };
+    const d = new Image(); d.onload = done; d.src = designSrc; dRef.current = d;
+    const i = new Image(); i.onload = done; i.src = implSrc;   iRef.current = i;
+  }, [designSrc, implSrc]);
+
+  /* redraw */
+  useEffect(() => {
+    if (!ready || !canvasRef.current) return;
+    const d = dRef.current, img = iRef.current;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+
+    if (mode === 'side') {
+      const W = d.naturalWidth + SIDE_GAP + img.naturalWidth;
+      const H = Math.max(d.naturalHeight, img.naturalHeight);
+      canvas.width = W; canvas.height = H;
+      ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, W, H);
+      ctx.drawImage(d, 0, 0);
+      ctx.drawImage(img, d.naturalWidth + SIDE_GAP, 0);
+
+      // divider line
+      ctx.strokeStyle = '#334155'; ctx.lineWidth = 1;
+      const gx = d.naturalWidth + SIDE_GAP / 2;
+      ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke();
+
+      // column labels
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(0, 0, d.naturalWidth, 36);
+      ctx.fillRect(d.naturalWidth + SIDE_GAP, 0, img.naturalWidth, 36);
+      ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 18px -apple-system,sans-serif';
+      ctx.fillText('设计图', 12, 24);
+      ctx.fillText('开发图', d.naturalWidth + SIDE_GAP + 12, 24);
+
+      // floating number annotations on impl (right)
+      const iOx = d.naturalWidth + SIDE_GAP;
+      issues.forEach((issue, idx) => {
+        const b = issue.bbox;
+        const bx = clamp(b.x * img.naturalWidth, 0, img.naturalWidth - 2);
+        const by = clamp(b.y * img.naturalHeight, 0, img.naturalHeight - 2);
+        // pick a representative value to show (first number in annotation_text)
+        const val = issue.annotation_text ? parseFloat(issue.annotation_text.match(/-?\d+/)?.[0]) : (idx + 1);
+        drawFloatNumber(ctx, isNaN(val) ? (idx + 1) : val, iOx + bx, by, img.naturalWidth, img.naturalHeight, issue.severity);
+      });
+      // floating number annotations on design (left)
+      issues.forEach((issue, idx) => {
+        const b = issue.bbox;
+        const bx = clamp(b.x * d.naturalWidth, 0, d.naturalWidth - 2);
+        const by = clamp(b.y * d.naturalHeight, 0, d.naturalHeight - 2);
+        const val = issue.annotation_text ? parseFloat(issue.annotation_text.match(/-?\d+/)?.[0]) : (idx + 1);
+        drawFloatNumber(ctx, isNaN(val) ? (idx + 1) : val, bx, by, d.naturalWidth, d.naturalHeight, issue.severity);
+      });
+    } else {
+      // overlay: both scaled to impl dimensions so bboxes align
+      const W = img.naturalWidth, H = img.naturalHeight;
+      canvas.width = W; canvas.height = H;
+      ctx.clearRect(0, 0, W, H);
+      ctx.globalAlpha = 1 - opacity;
+      ctx.drawImage(d, 0, 0, W, H);
+      ctx.globalAlpha = opacity;
+      ctx.drawImage(img, 0, 0, W, H);
+      ctx.globalAlpha = 1;
+      ctx.globalAlpha = 1;
+      issues.forEach((issue, idx) => {
+        const b = issue.bbox;
+        const bx = clamp(b.x * img.naturalWidth, 0, img.naturalWidth - 2);
+        const by = clamp(b.y * img.naturalHeight, 0, img.naturalHeight - 2);
+        const val = issue.annotation_text ? parseFloat(issue.annotation_text.match(/-?\d+/)?.[0]) : (idx + 1);
+        drawFloatNumber(ctx, isNaN(val) ? (idx + 1) : val, bx, by, img.naturalWidth, img.naturalHeight, issue.severity);
+      });
+    }
+  }, [ready, mode, opacity, issues, selectedId]);
+
+  /* hit test – only on impl region */
+  function hitTest(e) {
+    const canvas = canvasRef.current;
+    if (!canvas || !iRef.current) return null;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
+    let cx = (e.clientX - rect.left) * scaleX;
+    const cy = (e.clientY - rect.top) * scaleY;
+    if (mode === 'side') {
+      const implOffX = dRef.current.naturalWidth + SIDE_GAP;
+      if (cx < implOffX) return null;
+      cx -= implOffX;
+    }
+    return [...issues].reverse().find(({ bbox: b }) =>
+      cx >= b.x && cx <= b.x + b.width && cy >= b.y && cy <= b.y + b.height
+    );
+  }
+
+  const handleClick       = e => { const i = hitTest(e); if (i) onSelect(i.id); };
+  const handleContextMenu = e => { e.preventDefault(); const i = hitTest(e); if (i) onDelete(i.id); };
+  const handleMouseMove   = e => {
+    if (!canvasRef.current) return;
+    canvasRef.current.style.cursor = hitTest(e) ? 'pointer' : 'default';
+  };
+
+  if (!designSrc || !implSrc) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      {/* toolbar */}
+      <div className="flex items-center gap-3">
+        <div className="flex rounded-lg overflow-hidden border border-slate-700 text-sm font-medium">
+          {['side', 'overlay'].map(m => (
+            <button key={m} onClick={() => setMode(m)}
+              className={`px-3 py-1 transition-colors ${
+                mode === m ? 'bg-red-500 text-white' : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+              }`}>
+              {m === 'side' ? '并排' : '叠加'}
+            </button>
+          ))}
+        </div>
+        {mode === 'overlay' && (
+          <div className="flex items-center gap-2 flex-1 max-w-xs">
+            <span className="text-xs text-slate-400 shrink-0">设计</span>
+            <input type="range" min={0} max={1} step={0.01} value={opacity}
+              onChange={e => setOpacity(+e.target.value)}
+              className="flex-1 accent-red-500 cursor-pointer" />
+            <span className="text-xs text-slate-400 shrink-0">实现</span>
+          </div>
+        )}
+        <span className="text-xs text-slate-600 ml-auto">右键删除标注</span>
+      </div>
+
+      {/* canvas */}
+      <div className="rounded-xl overflow-hidden bg-slate-900 shadow-xl">
+        <canvas ref={canvasRef}
+          onClick={handleClick}
+          onContextMenu={handleContextMenu}
+          onMouseMove={handleMouseMove}
+          className="w-full block"
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ── IssueItem ───────────────────────────────────── */
+function IssueItem({ issue, selected, onClick, elRef }) {
+  const sev = SEV[issue.severity] || SEV['轻微'];
+  return (
+    <div ref={elRef} onClick={onClick}
+      className={`rounded-lg p-3 cursor-pointer border transition-all ${
+        selected
+          ? 'bg-slate-700/80 border-blue-600'
+          : 'bg-slate-800/60 border-transparent hover:bg-slate-800 hover:border-slate-700'
+      }`}
+    >
+      <div className="flex gap-2 items-start">
+        <span className="text-lg select-none leading-none mt-0.5">
+          {TYPE_ICON[issue.type] || '⚠️'}
+        </span>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-sm font-medium text-slate-100 truncate">{issue.element}</span>
+            <span className={`text-xs px-1.5 py-0.5 rounded-full font-medium ${sev.badge}`}>
+              {issue.severity}
+            </span>
+            <span className="text-xs text-slate-500">{issue.type}</span>
+          </div>
+          <p className="text-xs text-slate-400 mt-0.5 truncate">{issue.annotation_text}</p>
+          <div className="grid grid-cols-2 gap-1 mt-1.5 text-xs">
+            <div className="bg-emerald-950/60 text-emerald-300 rounded px-1.5 py-0.5 truncate">
+              <span className="text-emerald-600 mr-1">设计</span>{issue.design_value}
+            </div>
+            <div className="bg-red-950/60 text-red-300 rounded px-1.5 py-0.5 truncate">
+              <span className="text-red-600 mr-1">实现</span>{issue.implementation_value}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── App ─────────────────────────────────────────── */
+function App() {
+  const [design,     setDesign]     = useState(null);
+  const [designType, setDesignType] = useState('image/png');
+  const [impl,       setImpl]       = useState(null);
+  const [implType,   setImplType]   = useState('image/png');
+  const [issues,     setIssues]     = useState([]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [loading,    setLoading]    = useState(false);
+  const [progress,   setProgress]   = useState('');
+  const [error,      setError]      = useState(null);
+  const [analyzed,   setAnalyzed]   = useState(false);
+
+  const issueRefs = useRef({});
+
+  const canAnalyze = design && impl && !loading;
+
+  /* ── analyze (分区模式：上/中/下三段并行) ── */
+  const handleAnalyze = async () => {
+    if (!canAnalyze) return;
+    setLoading(true);
+    setError(null);
+    setProgress('正在切割图片...');
+
+    try {
+      const [designSections, implSections] = await Promise.all([
+        splitImage(design, designType, 3),
+        splitImage(impl, implType, 3),
+      ]);
+
+      setProgress('AI正在分区分析上/中/下三段（约40–90秒）...');
+
+      const sectionResults = await Promise.all(
+        designSections.map((dSec, i) => {
+          const iSec = implSections[i];
+          return fetch('/api/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              designImage: dSec.dataUrl.split(',')[1],
+              implementationImage: iSec.dataUrl.split(',')[1],
+              designMediaType: 'image/png',       // canvas toDataURL 始终输出 PNG
+              implementationMediaType: 'image/png',
+              implWidth: iSec.width,
+              implHeight: iSec.height,
+            }),
+          }).then(async res => {
+            const data = await res.json();
+            if (!res.ok) {
+              console.warn(`第${i + 1}段分析失败:`, data.error);
+              return { data: { issues: [] }, iSec, sectionIdx: i }; // 跳过失败段
+            }
+            return { data, iSec, sectionIdx: i };
+          }).catch(err => {
+            console.warn(`第${i + 1}段网络错误:`, err);
+            return { data: { issues: [] }, iSec, sectionIdx: i };
+          });
+        })
+      );
+
+      // 把各段 bbox 坐标换算回全图归一化坐标
+      const allIssues = [];
+      sectionResults.forEach(({ data, iSec, sectionIdx }) => {
+        (data.issues || []).forEach(issue => {
+          allIssues.push({
+            ...issue,
+            id: `s${sectionIdx}-${issue.id}`,
+            bbox: {
+              x: issue.bbox.x,
+              y: iSec.yRatio + issue.bbox.y * iSec.heightRatio,
+              width: issue.bbox.width,
+              height: issue.bbox.height * iSec.heightRatio,
+            },
+          });
+        });
+      });
+
+      setIssues(allIssues);
+      setAnalyzed(true);
+      setSelectedId(null);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+      setProgress('');
+    }
+  };
+
+  /* ── select issue (scroll into view) ── */
+  const handleSelect = id => {
+    setSelectedId(id);
+    issueRefs.current[id]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+
+  /* ── delete issue ── */
+  const handleDelete = id => {
+    setIssues(prev => prev.filter(i => i.id !== id));
+    if (selectedId === id) setSelectedId(null);
+  };
+
+  /* ── export composite report image ── */
+  const exportImage = async () => {
+    if (!design || !impl || !issues.length) return;
+
+    const [dImg, iImg] = await Promise.all([loadImg(design), loadImg(impl)]);
+
+    // ── layout ──
+    const MARGIN = 52, GAP = 44, LABEL_H = 58, RIGHT_W = 430, SUMMARY_H = 140;
+    const BADGE_R = 13, LH_TITLE = 22, LH_SUB = 20, ITEM_GAP = 18;
+    const SUB_MAX_LINES = 3;
+    const MAX_H = 1100, MAX_W = 520;
+
+    // scale both images to the same factor
+    const s = Math.min(
+      MAX_H / Math.max(dImg.naturalHeight, iImg.naturalHeight),
+      MAX_W / dImg.naturalWidth, MAX_W / iImg.naturalWidth, 1
+    );
+    const dW = Math.round(dImg.naturalWidth * s),  dH = Math.round(dImg.naturalHeight * s);
+    const iW = Math.round(iImg.naturalWidth * s),  iH = Math.round(iImg.naturalHeight * s);
+    const imgH = Math.max(dH, iH);
+
+    // ── phase 1: pre-measure right-panel heights on offscreen canvas ──
+    const mc = document.createElement('canvas');
+    mc.width = RIGHT_W; mc.height = 10;
+    const mctx = mc.getContext('2d');
+    const rMaxW = RIGHT_W - 10;
+
+    const itemHeights = issues.map(issue => {
+      mctx.font = '13px -apple-system, sans-serif';
+      const dL = Math.min(SUB_MAX_LINES, countLines(mctx, `设计图：${issue.design_value}`, rMaxW));
+      const iL = Math.min(SUB_MAX_LINES, countLines(mctx, `开发图：${issue.implementation_value}`, rMaxW));
+      return BADGE_R * 2 + 8          // badge row
+           + (dL + iL) * LH_SUB       // sub-text rows
+           + ITEM_GAP;
+    });
+
+    const rightPanelH = itemHeights.reduce((a, b) => a + b, 8);
+    const rightItemYPositions = [];
+    { let p = MARGIN + LABEL_H + 8; issues.forEach((_, i) => { rightItemYPositions.push(p + BADGE_R); p += itemHeights[i]; }); }
+    const contentH    = Math.max(imgH, rightPanelH);
+    const totalW = MARGIN + dW + GAP + iW + GAP + RIGHT_W + MARGIN;
+    const totalH = MARGIN + LABEL_H + contentH + GAP + SUMMARY_H + MARGIN;
+
+    // ── phase 2: render ──
+    const cv = document.createElement('canvas');
+    cv.width = totalW; cv.height = totalH;
+    const ctx = cv.getContext('2d');
+
+    ctx.fillStyle = '#1a1714';
+    ctx.fillRect(0, 0, totalW, totalH);
+
+    const xD = MARGIN, xI = MARGIN + dW + GAP, xR = xI + iW + GAP;
+    const yImg = MARGIN + LABEL_H;
+
+    // column labels
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 22px -apple-system, sans-serif';
+    ctx.fillText('设计图', xD, MARGIN + 36);
+    ctx.fillText('开发图', xI, MARGIN + 36);
+    ctx.fillText('问题说明', xR, MARGIN + 36);
+
+    // images
+    ctx.drawImage(dImg, xD, yImg, dW, dH);
+    ctx.drawImage(iImg, xI, yImg, iW, iH);
+
+    // ── markers on images ──
+    const sIx = iW / iImg.naturalWidth, sIy = iH / iImg.naturalHeight;
+    const sDx = dW / dImg.naturalWidth, sDy = dH / dImg.naturalHeight;
+
+    issues.forEach((issue, idx) => {
+      const num = idx + 1;
+      const b   = issue.bbox;
+      const val = issue.annotation_text ? parseFloat(issue.annotation_text.match(/-?\d+/)?.[0]) : num;
+      const displayVal = isNaN(val) ? num : val;
+      const color = (SEV[issue.severity] || SEV['轻微']).color;
+
+      [
+        { ox: xI, sx: sIx, sy: sIy, imgW: iW, imgH: iH },
+        { ox: xD, sx: sDx, sy: sDy, imgW: dW, imgH: dH },
+      ].forEach(({ ox, sx, sy, imgW, imgH: ih }) => {
+        const rx1 = Math.max(0, b.x * sx);
+        const ry1 = Math.max(0, b.y * sy);
+        if (rx1 >= imgW || ry1 >= ih) return;
+
+        // draw floating number badge
+        const text = String(displayVal);
+        const pad = 5;
+        ctx.font = `bold 14px monospace`;
+        const tw = ctx.measureText(text).width;
+        const bw = tw + pad * 2, bh = 20 + pad * 2;
+        const bx = ox + rx1 + 4, by = yImg + ry1 + 4;
+
+        ctx.fillStyle = color + 'cc';
+        cvRoundRect(ctx, bx, by, bw, bh, 5);
+        ctx.fill();
+
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, bx + bw / 2, by + bh / 2);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+      });
+    });
+
+    // ── right panel ──
+    let ry = MARGIN + LABEL_H + 8;
+
+    issues.forEach((issue, idx) => {
+      const num = idx + 1;
+      const badgeCY = ry + BADGE_R;
+
+      // badge
+      ctx.fillStyle    = '#ff3333';
+      ctx.beginPath();
+      ctx.arc(xR + BADGE_R, badgeCY, BADGE_R, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle    = '#fff';
+      ctx.font         = 'bold 13px monospace';
+      ctx.textAlign    = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(num, xR + BADGE_R, badgeCY);
+      ctx.textAlign    = 'left';
+      ctx.textBaseline = 'alphabetic';
+
+      // title – single line beside badge
+      ctx.fillStyle = '#ffffff';
+      ctx.font      = 'bold 15px -apple-system, sans-serif';
+      const titleX  = xR + BADGE_R * 2 + 8;
+      const titleMaxW = RIGHT_W - BADGE_R * 2 - 10;
+      // truncate to one line
+      let title = `${issue.element}${issue.type}不一致`;
+      while (title.length > 4 && ctx.measureText(title).width > titleMaxW) title = title.slice(0, -1);
+      if (ctx.measureText(`${issue.element}${issue.type}不一致`).width > titleMaxW) title += '…';
+      ctx.fillText(title, titleX, badgeCY + 5);
+
+      ry += BADGE_R * 2 + 8;   // move below badge row
+
+      // sub-lines
+      ctx.fillStyle = '#999999';
+      ctx.font      = '13px -apple-system, sans-serif';
+      ry = canvasWrapText(ctx, `设计图：${issue.design_value}`,          xR + 6, ry, rMaxW, LH_SUB, SUB_MAX_LINES);
+      ry = canvasWrapText(ctx, `开发图：${issue.implementation_value}`,   xR + 6, ry, rMaxW, LH_SUB, SUB_MAX_LINES);
+      ry += ITEM_GAP;
+    });
+
+    // ── connector lines: impl image badge → right panel item ──
+    const LINE_BR = 12;
+    issues.forEach((issue, idx) => {
+      const b = issue.bbox;
+      const rx1 = Math.max(0, b.x * sIx);
+      const ry1 = Math.max(0, b.y * sIy);
+      const rx2 = Math.min((b.x + b.width) * sIx, iW);
+      const ry2 = Math.min((b.y + b.height) * sIy, iH);
+      if (rx2 <= rx1 || ry2 <= ry1) return;
+      const ax = xI + rx1, ay = yImg + ry1, aw = rx2 - rx1;
+      const imgBadgeX = Math.max(ax + LINE_BR + 2, Math.min(ax + aw - LINE_BR - 2, xI + iW - LINE_BR - 2));
+      const imgBadgeY = Math.max(yImg + LINE_BR + 2, ay + LINE_BR + 2);
+      const panelBadgeY = rightItemYPositions[idx];
+      ctx.save();
+      ctx.strokeStyle = '#ff4444';
+      ctx.lineWidth = 1.5;
+      ctx.globalAlpha = 0.65;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(imgBadgeX + LINE_BR, imgBadgeY);
+      ctx.lineTo(xR, panelBadgeY);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // ── summary ──
+    const sumY = MARGIN + LABEL_H + imgH + GAP;
+    const sumW = dW + GAP + iW;
+
+    ctx.fillStyle = '#2a2622';
+    cvRoundRect(ctx, xD, sumY, sumW, SUMMARY_H, 12);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font      = 'bold 18px -apple-system, sans-serif';
+    ctx.fillText('总结', xD + 22, sumY + 34);
+
+    const sevC  = issues.filter(i => i.severity === '严重').length;
+    const medC  = issues.filter(i => i.severity === '中等').length;
+    const lilC  = issues.filter(i => i.severity === '轻微').length;
+    const types = [...new Set(issues.map(i => i.type))].join('、');
+
+    ctx.fillStyle = '#cccccc';
+    ctx.font      = '14px -apple-system, sans-serif';
+    canvasWrapText(ctx,
+      `• 共发现 ${issues.length} 处差异：严重 ${sevC} 项，中等 ${medC} 项，轻微 ${lilC} 项`,
+      xD + 22, sumY + 62, sumW - 44, 22);
+    canvasWrapText(ctx,
+      `• 差异涉及 ${types} 等方面，请根据设计规范逐项修复，确保视觉还原度`,
+      xD + 22, sumY + 90, sumW - 44, 22);
+
+    const a = document.createElement('a');
+    a.download = `ui-review-report-${Date.now()}.png`;
+    a.href = cv.toDataURL('image/png');
+    a.click();
+  };
+
+  /* ── export markdown ── */
+  const exportMarkdown = () => {
+    const date = new Date().toLocaleString('zh-CN');
+    const lines = [
+      `# UI还原度走查报告\n`,
+      `**生成时间**: ${date}  `,
+      `**问题总数**: ${issues.length}\n`,
+    ];
+    ['严重', '中等', '轻微'].forEach(sev => {
+      const list = issues.filter(i => i.severity === sev);
+      if (!list.length) return;
+      const icon = sev === '严重' ? '🔴' : sev === '中等' ? '🟠' : '🟡';
+      lines.push(`\n## ${icon} ${sev}问题 (${list.length})\n`);
+      list.forEach((issue, idx) => {
+        lines.push(
+          `### ${idx + 1}. ${issue.element} — ${issue.type}`,
+          ``,
+          `- **问题**: ${issue.annotation_text}`,
+          `- **设计稿**: \`${issue.design_value}\``,
+          `- **当前实现**: \`${issue.implementation_value}\``,
+          `- **位置**: x=${issue.bbox.x} y=${issue.bbox.y} w=${issue.bbox.width} h=${issue.bbox.height}`,
+          ``,
+        );
+      });
+    });
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.download = `ui-review-${Date.now()}.md`;
+    a.href = URL.createObjectURL(blob);
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const sevCounts = {
+    严重: issues.filter(i => i.severity === '严重').length,
+    中等: issues.filter(i => i.severity === '中等').length,
+    轻微: issues.filter(i => i.severity === '轻微').length,
+  };
+
+  /* ── render ── */
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* Header */}
+      <header className="bg-slate-900 border-b border-slate-800 sticky top-0 z-20">
+        <div className="max-w-screen-xl mx-auto px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center font-bold text-sm shrink-0">
+              UI
+            </div>
+            <span className="font-semibold text-white whitespace-nowrap">还原度走查</span>
+            <span className="text-xs text-slate-500 hidden md:inline">设计稿 × 前端实现 · AI对比</span>
+          </div>
+
+          {analyzed && (
+            <div className="flex gap-2 shrink-0">
+              <button onClick={exportImage}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-xs text-slate-200 transition-colors flex items-center gap-1.5 whitespace-nowrap">
+                🖼 导出标注图
+              </button>
+              <button onClick={exportMarkdown}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-xs text-slate-200 transition-colors flex items-center gap-1.5 whitespace-nowrap">
+                📋 导出修复清单
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-screen-xl mx-auto w-full px-6 py-6 flex flex-col gap-6">
+
+        {/* Upload panel */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+          <div className="grid grid-cols-2 gap-4 mb-4">
+            <UploadZone title="上传设计稿" icon="🎨" preview={design}
+              onFile={(url, t) => { setDesign(url); setDesignType(t); setAnalyzed(false); setIssues([]); }} />
+            <UploadZone title="上传实现图" icon="💻" preview={impl}
+              onFile={(url, t) => { setImpl(url); setImplType(t); setAnalyzed(false); setIssues([]); }} />
+          </div>
+
+          <button onClick={handleAnalyze} disabled={!canAnalyze}
+            className={`w-full h-12 rounded-xl font-semibold text-sm transition-all flex items-center justify-center gap-2 ${
+              canAnalyze
+                ? 'bg-indigo-600 hover:bg-indigo-500 active:scale-[.99] text-white shadow-lg shadow-indigo-900/40'
+                : 'bg-slate-800 text-slate-600 cursor-not-allowed'
+            }`}
+          >
+            {loading
+              ? <><span className="spin text-base">⏳</span> {progress}</>
+              : <>🔍 一键走查</>
+            }
+          </button>
+
+          {error && (
+            <div className="mt-3 flex items-start gap-2 bg-red-950/40 border border-red-800/60 rounded-xl p-3">
+              <span className="text-red-400 shrink-0">⚠️</span>
+              <div>
+                <p className="text-sm text-red-300">{error}</p>
+                <button onClick={handleAnalyze}
+                  className="text-xs text-red-400 hover:text-red-200 underline mt-1">重试</button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Results */}
+        {analyzed && (
+          <div className="flex gap-5 fade-in">
+            {/* Canvas area */}
+            <div className="flex-1 min-w-0 flex flex-col gap-2">
+              <div className="flex items-center gap-2 flex-wrap text-xs">
+                <span className="text-sm font-semibold text-slate-200 mr-1">标注预览</span>
+                {sevCounts.严重 > 0 && <span className="bg-red-900/50 text-red-300 px-2 py-0.5 rounded-full">🔴 严重 {sevCounts.严重}</span>}
+                {sevCounts.中等 > 0 && <span className="bg-orange-900/50 text-orange-300 px-2 py-0.5 rounded-full">🟠 中等 {sevCounts.中等}</span>}
+                {sevCounts.轻微 > 0 && <span className="bg-yellow-900/50 text-yellow-300 px-2 py-0.5 rounded-full">🟡 轻微 {sevCounts.轻微}</span>}
+              </div>
+              <CompareCanvas
+                designSrc={design}
+                implSrc={impl}
+                issues={issues}
+                selectedId={selectedId}
+                onSelect={handleSelect}
+                onDelete={handleDelete}
+              />
+            </div>
+
+            {/* Issue list */}
+            <div className="w-72 shrink-0 flex flex-col bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden"
+              style={{ maxHeight: 'calc(100vh - 120px)', position: 'sticky', top: 72 }}>
+              <div className="px-4 py-3 border-b border-slate-800 shrink-0">
+                <p className="font-semibold text-sm text-white">问题清单</p>
+                <p className="text-xs text-slate-500 mt-0.5">共 {issues.length} 项差异</p>
+              </div>
+              <div className="overflow-y-auto flex-1 p-2 space-y-1">
+                {issues.length === 0
+                  ? <div className="text-center py-10 text-slate-500 text-sm">未发现差异 🎉</div>
+                  : ['严重', '中等', '轻微'].map(sev => {
+                      const list = issues.filter(i => i.severity === sev);
+                      if (!list.length) return null;
+                      return (
+                        <div key={sev}>
+                          <div className={`text-xs font-semibold px-2 py-1.5 rounded-md mb-1 ${SEV[sev].badge}`}>
+                            {sev} · {list.length} 项
+                          </div>
+                          {list.map(issue => (
+                            <IssueItem key={issue.id} issue={issue}
+                              selected={selectedId === issue.id}
+                              onClick={() => handleSelect(issue.id)}
+                              elRef={el => { issueRefs.current[issue.id] = el; }}
+                            />
+                          ))}
+                        </div>
+                      );
+                    })
+                }
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Empty hint */}
+        {!analyzed && !loading && (design || impl) && (
+          <div className="flex-1 flex items-center justify-center py-16">
+            <div className="text-center space-y-2">
+              <div className="text-5xl">🔍</div>
+              <p className="text-slate-300 font-medium">上传两张图片后点击「一键走查」</p>
+              <p className="text-slate-500 text-sm">AI将自动对比设计稿与实现图的全部视觉差异</p>
+            </div>
+          </div>
+        )}
+
+      </main>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
